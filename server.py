@@ -1,3 +1,4 @@
+cat << 'EOF' > ~/taxi-call-mcp/server.py
 import asyncio
 import os
 import time
@@ -26,11 +27,11 @@ except ImportError:
 
 KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY", "").strip()
 AI_PHONE_BRIDGE_URL = os.getenv(
-    "AI_PHONE_BRIDGE_URL", "https://ai-phone-bridge-xxxxx-du.a.run.app"
+    "AI_PHONE_BRIDGE_URL", "https://ai-phone-bridge-584770825471.us-central1.run.app"
 ).rstrip("/")
 BRIDGE_API_KEY = os.getenv("BRIDGE_API_KEY", "").strip()
 
-# 간단한 메모리 기반 호출 빈도 제한 (분당 최대 20회)
+# 메모리 기반 호출 빈도 제한 (분당 최대 20회)
 _call_timestamps: dict[str, list[float]] = defaultdict(list)
 RATE_LIMIT_MAX = 20
 RATE_LIMIT_WINDOW = 60.0
@@ -47,18 +48,24 @@ def _check_rate_limit(bucket: str = "global") -> Optional[str]:
     return None
 
 
-# 주요 공항·대형 콜택시 기본 샘플 DB (실서비스 시 Firestore 또는 JSON 확장 권장)
+def _bridge_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if BRIDGE_API_KEY:
+        headers["x-api-key"] = BRIDGE_API_KEY
+    return headers
+
+
 CURATED_AIRPORT_TAXIS = [
     {
         "name": "인천공항 점보콜밴 예약센터",
-        "phone": "1588-0000",  # 실제 운영 번호로 교체 필요
+        "phone": "1588-0000",  # 실제 운영 번호로 교체 권장
         "region": "수도권/인천공항",
         "vehicle": "카니발/스타리아 대형밴 (캐리어 최대 5개)",
         "note": "새벽 3시~6시 공항 샌딩·픽업 사전 예약 전문",
     },
     {
         "name": "김포·인천공항 안심콜택시",
-        "phone": "1577-0000",  # 실제 운영 번호로 교체 필요
+        "phone": "1577-0000",  # 실제 운영 번호로 교체 권장
         "region": "서울/경기/공항",
         "vehicle": "중형 세단 / 모범 / 대형",
         "note": "24시간 전화 접수 및 정액제/미터기 선택 가능",
@@ -67,12 +74,10 @@ CURATED_AIRPORT_TAXIS = [
 
 
 async def _kakao_geocode(client: httpx.AsyncClient, query: str) -> Optional[dict]:
-    """카카오 로컬 키워드/주소 검색으로 장소명과 좌표(x=경도, y=위도)를 반환합니다."""
     if not KAKAO_REST_API_KEY:
         return None
     headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
 
-    # 1차: 키워드 검색 (역명, 건물명, 공항 등)
     kw_res = await client.get(
         "https://dapi.kakao.com/v2/local/search/keyword.json",
         headers=headers,
@@ -89,7 +94,6 @@ async def _kakao_geocode(client: httpx.AsyncClient, query: str) -> Optional[dict
                 "y": d["y"],
             }
 
-    # 2차: 주소 검색 폴백
     addr_res = await client.get(
         "https://dapi.kakao.com/v2/local/search/address.json",
         headers=headers,
@@ -109,7 +113,6 @@ async def _kakao_geocode(client: httpx.AsyncClient, query: str) -> Optional[dict
 
 
 def _estimate_surcharge_rate(hour: int) -> tuple[float, str]:
-    """시간대별 일반적인 심야 할증률 추정 (서울 기준 근사치, 지자체별 상이)."""
     if 23 <= hour or hour < 2:
         return 0.40, "심야 피크 할증 약 40% 구간 (23:00~02:00)"
     if hour == 22 or (2 <= hour < 4):
@@ -142,7 +145,6 @@ async def estimate_taxi_fare_and_uber_link(
         if not end_pt:
             return f"도착지 '{destination}'의 좌표를 찾지 못했습니다. 정확한 역명이나 도로명 주소로 다시 입력해 주세요."
 
-        # 카카오 모빌리티 길찾기 API 호출
         dir_res = await client.get(
             "https://apis-navi.kakaomobility.com/v1/directions",
             headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
@@ -167,12 +169,10 @@ async def estimate_taxi_fare_and_uber_link(
         base_taxi_fare = fare_info.get("taxi", 0)
         toll_fare = fare_info.get("toll", 0)
 
-    # 심야 할증 시뮬레이션
     target_hour = departure_hour if departure_hour is not None else datetime.now().hour
     surcharge_rate, surcharge_label = _estimate_surcharge_rate(target_hour % 24)
     estimated_total = int(round((base_taxi_fare * (1 + surcharge_rate) + toll_fare) / 100) * 100)
 
-    # 우버 앱 호출 딥링크(Universal Link) 생성
     uber_params = {
         "action": "setPickup",
         "pickup[latitude]": start_pt["y"],
@@ -218,7 +218,6 @@ async def search_call_taxis(
                 f"- **{item['name']}** | 전화: `{item['phone']}` | 차종: {item['vehicle']} ({item['note']})"
             )
 
-    # 카카오 로컬 API로 해당 지역의 콜택시 업체 검색
     if KAKAO_REST_API_KEY:
         async with httpx.AsyncClient(timeout=8.0) as client:
             res = await client.get(
@@ -229,7 +228,7 @@ async def search_call_taxis(
             if res.status_code == 200:
                 for doc in res.json().get("documents", []):
                     phone = doc.get("phone")
-                    if phone:  # 전화번호가 등록된 콜센터만 필터링
+                    if phone:
                         results.append(
                             f"- **{doc['place_name']}** | 전화: `{phone}` | 주소: {doc.get('road_address_name') or doc.get('address_name')}"
                         )
@@ -260,9 +259,6 @@ async def request_taxi_phone_booking(
     if err := _check_rate_limit("call"):
         return err
 
-    if not BRIDGE_API_KEY:
-        return "오류: BRIDGE_API_KEY 환경 변수가 설정되지 않아 전화를 발신할 수 없습니다."
-
     reservation_details = (
         f"[택시 배차/예약 요청] "
         f"출발지: {origin} / 도착지: {destination} / "
@@ -283,10 +279,7 @@ async def request_taxi_phone_booking(
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
             f"{AI_PHONE_BRIDGE_URL}/api/v1/calls/reservation",
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": BRIDGE_API_KEY,
-            },
+            headers=_bridge_headers(),
             json=payload,
         )
 
@@ -309,16 +302,13 @@ async def request_taxi_phone_booking(
 async def get_taxi_booking_status(
     call_id: str = Field(description="request_taxi_phone_booking에서 반환받은 통화 ID(callId)"),
 ) -> str:
-    """AI 콜택시 예약 통화의 진행 상태와 배차 확정 결과를 확인합니다 (최대 약 40초간 4초 간격으로 상태 폴링)."""
-    if not BRIDGE_API_KEY:
-        return "오류: BRIDGE_API_KEY 환경 변수가 설정되지 않았습니다."
-
-    max_attempts = 10  # 4초 * 10회 = 최대 40초 대기 후 중간/최종 상태 반환
+    """AI 콜택시 예약 통화의 진행 상태와 배차 확정 결과를 확인합니다 (최대 약 60초간 4초 간격으로 상태 폴링)."""
+    max_attempts = 15  # 4초 * 15회 = 최대 60초 대기
     async with httpx.AsyncClient(timeout=10.0) as client:
         for _ in range(max_attempts):
             res = await client.get(
                 f"{AI_PHONE_BRIDGE_URL}/api/v1/calls/{call_id}",
-                headers={"x-api-key": BRIDGE_API_KEY},
+                headers=_bridge_headers(),
             )
             if res.status_code == 200:
                 data = res.json()
@@ -342,3 +332,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app = mcp.streamable_http_app()
     uvicorn.run(app, host="0.0.0.0", port=port)
+EOF
